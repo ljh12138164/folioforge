@@ -1,6 +1,13 @@
-# Image origin: provision the independent image container on 18087 before enabling.
+# Image origin: serve PixelForge static output directly from host Nginx (/var/www/pixelforge/current).
 # The current ECS Origin CA certificate covers *.ljhboard.cn (verified 2026-10-27).
 # Keep Cloudflare proxy enabled when using this Origin CA certificate.
+map $uri $pixelforge_cache_control {
+    default "public, no-cache, must-revalidate";
+    ~^/_next/static/ "public, max-age=31536000, immutable";
+    /healthz "no-store";
+    /release.txt "no-store";
+}
+
 server {
     listen 80;
     listen [::]:80;
@@ -17,13 +24,46 @@ server {
     ssl_certificate_key /www/server/panel/vhost/cert/ai.ljhboard.cn/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
 
-    location / {
-        proxy_pass http://127.0.0.1:18087;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_cache off;
+    root /var/www/pixelforge/current;
+    index index.html;
+    charset utf-8;
+    absolute_redirect off;
+    server_tokens off;
+
+    add_header Cache-Control $pixelforge_cache_control always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css application/javascript application/json application/xml application/wasm image/svg+xml;
+
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
     }
+    location = /sitemap.xml {
+        types { application/xml xml; }
+        try_files $uri =404;
+    }
+    location ~ \.mjs$ {
+        types { application/javascript mjs; }
+        try_files $uri =404;
+    }
+    location ~ \.wasm$ {
+        types { application/wasm wasm; }
+        try_files $uri =404;
+    }
+    location /_next/static/ {
+        try_files $uri =404;
+    }
+    location / {
+        try_files $uri $uri/ =404;
+    }
+    error_page 404 /404.html;
+    location = /404.html { internal; }
 }

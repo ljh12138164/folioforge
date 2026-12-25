@@ -104,12 +104,14 @@ jobs:
           key: ocr-models-${{ hashFiles('apps/pdf-web/scripts/prepare-ocr-assets.mjs') }}
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - name: Build and verify release images
+      - name: Stamp static release metadata
         run: |
-          docker build --build-arg RELEASE_SHA="$GITHUB_SHA" -t "folioforge:sha-$GITHUB_SHA" .
-          node scripts/test-runtime-image.mjs "folioforge:sha-$GITHUB_SHA" "$GITHUB_SHA" pdf
-          docker build --build-arg WEB_APP=image-web --build-arg RELEASE_SHA="$GITHUB_SHA" -t "pixelforge:sha-$GITHUB_SHA" .
-          node scripts/test-runtime-image.mjs "pixelforge:sha-$GITHUB_SHA" "$GITHUB_SHA" image
+          test -f apps/pdf-web/out/pdf-sw.js
+          test -f apps/pdf-web/out/guide/index.html
+          test -f apps/image-web/out/convert/index.html
+          test -f apps/image-web/out/guide/index.html
+          printf '%s\n' "$GITHUB_SHA" > apps/pdf-web/out/release.txt
+          printf '%s\n' "$GITHUB_SHA" > apps/image-web/out/release.txt
       - name: Configure restricted SSH client
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
@@ -120,20 +122,20 @@ jobs:
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/deploy_key ~/.ssh/known_hosts
-      - name: Deploy immutable image streams
+      - name: Deploy static release streams
         env:
           DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
           DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
           DEPLOY_USER: ${{ vars.DEPLOY_USER || 'folioforge-deploy' }}
         run: |
           test -n "$DEPLOY_HOST"
-          ship() { # image, remote command
-            docker save "$1:sha-$GITHUB_SHA" | gzip | ssh -i ~/.ssh/deploy_key \
+          ship() { # out_dir, remote command
+            tar -C "$1" -czf - . | ssh -i ~/.ssh/deploy_key \
               -p "$DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
               "$DEPLOY_USER@$DEPLOY_HOST" "$2"
           }
-          ship folioforge "deploy sha-$GITHUB_SHA"
-          ship pixelforge "deploy sha-$GITHUB_SHA image"
+          ship apps/pdf-web/out "deploy sha-$GITHUB_SHA"
+          ship apps/image-web/out "deploy sha-$GITHUB_SHA image"
       - name: Verify public releases
         run: |
           node scripts/verify-deployment.mjs https://pdf.ljhboard.cn "$GITHUB_SHA" pdf

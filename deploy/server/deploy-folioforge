@@ -4,65 +4,149 @@ set -euo pipefail
 NEW_TAG=${1:-}
 PRODUCT=${2:-pdf}
 case "$PRODUCT" in
-    pdf) STACK_DIR=/opt/stacks/folioforge IMAGE=folioforge PORT=18085 ;;
-    image) STACK_DIR=/opt/stacks/pixelforge IMAGE=pixelforge PORT=18087 ;;
+    pdf)
+        STACK_DIR=/opt/stacks/folioforge
+        WEB_ROOT=/var/www/folioforge
+        IMAGE=folioforge
+        SITE_HOST=pdf.ljhboard.cn
+        ;;
+    image)
+        STACK_DIR=/opt/stacks/pixelforge
+        WEB_ROOT=/var/www/pixelforge
+        IMAGE=pixelforge
+        SITE_HOST=img.ljhboard.cn
+        ;;
     *) echo "Unknown product." >&2; exit 2 ;;
 esac
 if [[ $# -lt 1 || $# -gt 2 || ! "$NEW_TAG" =~ ^sha-[0-9a-f]{40}$ ]]; then
-    echo "Invalid image tag." >&2
+    echo "Invalid release tag." >&2
     exit 2
 fi
-test -f "$STACK_DIR/compose.yaml"
+
+mkdir -p "$STACK_DIR" "$WEB_ROOT/releases"
+chmod 755 "$WEB_ROOT" "$WEB_ROOT/releases"
 exec 9>"/run/lock/$IMAGE-deploy.lock"
 flock -n 9 || { echo "Another FolioForge deployment is running." >&2; exit 3; }
 cd "$STACK_DIR"
 
-PREVIOUS_TAG=$(sed -n 's/^IMAGE_TAG=//p' .env 2>/dev/null || true)
+PREVIOUS_TAG=$(sed -nE 's/^(RELEASE_TAG|IMAGE_TAG)=//p' .env 2>/dev/null | head -n 1 || true)
 if [[ -n "$PREVIOUS_TAG" && ! "$PREVIOUS_TAG" =~ ^sha-[0-9a-f]{40}$ ]]; then
     echo "Invalid previous release configuration." >&2; exit 2
 fi
-
-# Only import an image stream. Release input cannot replace host scripts/config.
-gzip -dc | docker load
-REVISION=$(docker image inspect "$IMAGE:$NEW_TAG" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
-[[ "$REVISION" = "${NEW_TAG#sha-}" ]] || { echo "Image revision mismatch." >&2; exit 2; }
 if [[ "$NEW_TAG" = "$PREVIOUS_TAG" ]]; then
     echo "Release tag is already active; use a new commit for a new deployment." >&2; exit 2
 fi
 
+PREVIOUS_TARGET=''
+if [[ -L "$WEB_ROOT/current" ]]; then
+    PREVIOUS_TARGET=$(readlink "$WEB_ROOT/current")
+fi
+
+NEW_RELEASE="$WEB_ROOT/releases/$NEW_TAG"
+rm -rf "$NEW_RELEASE"
+mkdir -p "$NEW_RELEASE"
+chmod 755 "$NEW_RELEASE"
+
+# Only import a static site archive stream. Release input cannot replace host scripts/config.
+if ! python3 -I -c '
+import os, shutil, sys, tarfile
+from pathlib import Path, PurePosixPath
+
+dest = Path(sys.argv[1]).resolve()
+with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz", bufsize=65536) as archive:
+    for entry in archive:
+        name = entry.name
+        if not name or name == ".":
+            continue
+        if name.startswith("./"):
+            name = name[2:]
+        if not name:
+            continue
+        p = PurePosixPath(name)
+        if p.is_absolute() or ".." in p.parts:
+            sys.exit(f"Unsafe path in release archive: {entry.name}")
+        target = (dest / Path(*p.parts)).resolve()
+        if dest not in target.parents and target != dest:
+            sys.exit(f"Path escapes web root: {entry.name}")
+        if entry.isdir():
+            target.mkdir(parents=True, exist_ok=True)
+            os.chmod(target, 0o755)
+        elif entry.isfile():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.extractfile(entry) as src, target.open("wb") as out:
+                shutil.copyfileobj(src, out, 65536)
+            os.chmod(target, 0o644)
+        else:
+            sys.exit(f"Unsupported non-regular entry: {entry.name}")
+while sys.stdin.buffer.read(65536):
+    pass
+' "$NEW_RELEASE"; then
+    rm -rf "$NEW_RELEASE"
+    exit 2
+fi
+
+REVISION=$(tr -d '\r\n' < "$NEW_RELEASE/release.txt" 2>/dev/null || true)
+if [[ "$REVISION" != "${NEW_TAG#sha-}" ]]; then
+    rm -rf "$NEW_RELEASE"
+    echo "Release revision mismatch." >&2
+    exit 2
+fi
+
 write_tag() {
     umask 077
-    printf 'IMAGE_TAG=%s\n' "$1" > .env.next
+    printf 'RELEASE_TAG=%s\n' "$1" > .env.next
     mv .env.next .env
+}
+switch_current() {
+    ln -sfn "$1" "$WEB_ROOT/current.next"
+    mv -Tf "$WEB_ROOT/current.next" "$WEB_ROOT/current"
 }
 healthy() {
     local expected=$1 attempt
-    for ((attempt=0; attempt<20; attempt++)); do
-        if curl --fail --silent --max-time 3 http://127.0.0.1:$PORT/healthz >/dev/null \
-            && [[ "$(curl --fail --silent --max-time 3 http://127.0.0.1:$PORT/release.txt)" = "${expected#sha-}" ]]; then
+    for ((attempt=0; attempt<15; attempt++)); do
+        if curl --noproxy '*' --resolve "$SITE_HOST:443:127.0.0.1" -kfsS --max-time 3 "https://$SITE_HOST/healthz" >/dev/null \
+            && [[ "$(curl --noproxy '*' --resolve "$SITE_HOST:443:127.0.0.1" -kfsS --max-time 3 "https://$SITE_HOST/release.txt" | tr -d '\r\n')" = "${expected#sha-}" ]]; then
             return 0
         fi
-        sleep 2
+        sleep 1
     done
     return 1
 }
+
 if [[ -f .env ]]; then cp -p .env .env.previous; fi
 write_tag "$NEW_TAG"
-if docker compose up -d --remove-orphans web && healthy "$NEW_TAG"; then
-    echo "Deployment healthy: $NEW_TAG"
+switch_current "$NEW_RELEASE"
+
+if healthy "$NEW_TAG"; then
+    # Retire legacy static Nginx container once host Nginx serves the release cleanly.
+    if [[ -f "$STACK_DIR/compose.yaml" ]]; then
+        docker compose down --remove-orphans >/dev/null 2>&1 || true
+    fi
+    python3 -I -c '
+import shutil, sys
+from pathlib import Path
+releases_dir = Path(sys.argv[1])
+keep = {Path(p).resolve() for p in sys.argv[2:] if p}
+dirs = sorted((p for p in releases_dir.glob("sha-*") if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
+for old in dirs[3:]:
+    if old.resolve() not in keep:
+        shutil.rmtree(old, ignore_errors=True)
+' "$WEB_ROOT/releases" "$NEW_RELEASE" "$PREVIOUS_TARGET"
+    echo "Deployment healthy (static host Nginx): $NEW_TAG"
     exit 0
 fi
 
 echo "Deployment failed; restoring previous release." >&2
-docker compose logs --tail 60 web >&2 || true
-if [[ -n "$PREVIOUS_TAG" ]]; then
+if [[ -n "$PREVIOUS_TARGET" && -n "$PREVIOUS_TAG" ]]; then
+    switch_current "$PREVIOUS_TARGET"
     write_tag "$PREVIOUS_TAG"
-    docker compose up -d --remove-orphans web
+    rm -rf "$NEW_RELEASE"
     healthy "$PREVIOUS_TAG" || { echo "Rollback also failed; operator intervention required." >&2; exit 5; }
     echo "Rolled back to $PREVIOUS_TAG" >&2
 else
-    docker compose down
+    rm -f "$WEB_ROOT/current"
+    rm -rf "$NEW_RELEASE"
     rm -f .env
-    echo "First deployment failed; stopped the failed service." >&2
+    echo "First deployment failed; removed the failed release." >&2
 fi
 exit 4
